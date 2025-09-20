@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Analyse Boursière</title>
+    <script src="https://cdn.jsdelivr.net/pyodide/v0.24.1/full/pyodide.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; padding: 20px; background-color: #f4f4f4; }
+        h1 { text-align: center; color: #333; }
+        input, button { padding: 10px; margin: 5px; font-size: 16px; }
+        #output { margin-top: 20px; background: white; padding: 15px; border-radius: 5px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #4CAF50; color: white; }
+        canvas { display: block; margin: 10px auto; }
+    </style>
+</head>
+<body>
+    <h1>Analyse et Prévision Boursière</h1>
+    <input type="text" id="tickers" placeholder="Entrez les tickers (ex: AAPL,MSFT,GOOGL)">
+    <button onclick="analyzeStocks()">Analyser</button>
+    <div id="output"></div>
+    <canvas id="chart" width="800" height="400"></canvas>
+
+    <script>
+        async function loadPyodideAndPackages() {
+            let pyodide = await loadPyodide();
+            await pyodide.loadPackage("micropip");
+            await pyodide.runPythonAsync(`
+                import micropip
+                await micropip.install('yfinance')
+                await micropip.install('pandas')
+                await micropip.install('numpy')
+                await micropip.install('statsmodels')
+            `);
+            return pyodide;
+        }
+
+        let pyodideReady = loadPyodideAndPackages();
+
+        async function analyzeStocks() {
+            let pyodide = await pyodideReady;
+            let tickers = document.getElementById("tickers").value.split(",").map(t => t.trim());
+            if (tickers.length === 0 || tickers[0] === "") {
+                document.getElementById("output").innerHTML = "<p>Veuillez entrer au moins un ticker.</p>";
+                return;
+            }
+
+            let results = [];
+            for (let ticker of tickers) {
+                let result = await pyodide.runPythonAsync(`
+                    import yfinance as yf
+                    import pandas as pd
+                    import numpy as np
+                    from statsmodels.tsa.arima.model import ARIMA
+                    from datetime import datetime, timedelta
+                    import json
+
+                    ticker = "${ticker}"
+                    start_date = "2023-01-01"
+                    end_date = datetime.now().strftime("%Y-%m-%d")
+                    data = yf.download(ticker, start=start_date, end=end_date, progress=False)
+                    if data.empty:
+                        result = {"ticker": ticker, "error": "Aucune donnée trouvée"}
+                    else:
+                        data['MA50'] = data['Close'].rolling(window=50).mean()
+                        current_price = data['Close'][-1]
+                        model = ARIMA(data['Close'], order=(5,1,0))
+                        model_fit = model.fit()
+                        forecast_7 = model_fit.forecast(steps=7)[-1]
+                        forecast_30 = model_fit.forecast(steps=30)[-1]
+                        forecast_90 = model_fit.forecast(steps=90)[-1]
+                        potential_7 = (forecast_7 - current_price) / current_price * 100
+                        potential_30 = (forecast_30 - current_price) / current_price * 100
+                        potential_90 = (forecast_90 - current_price) / current_price * 100
+                        result = {
+                            "ticker": ticker,
+                            "current_price": float(current_price),
+                            "potential_7": float(potential_7),
+                            "potential_30": float(potential_30),
+                            "potential_90": float(potential_90),
+                            "historical_prices": data['Close'].tail(30).tolist(),
+                            "historical_dates": data.index[-30:].strftime("%Y-%m-%d").tolist()
+                        }
+                    json.dumps(result)
+                `);
+                results.push(JSON.parse(result));
+            }
+
+            // Trier par potentiel à 30 jours
+            results.sort((a, b) => (b.potential_30 || -Infinity) - (a.potential_30 || -Infinity));
+            let top10 = results.slice(0, 10);
+
+            // Afficher les résultats
+            let output = `
+                <h2>Résultats de l'Analyse</h2>
+                <p><strong>Source des données :</strong> Yahoo Finance via yfinance</p>
+                <table>
+                    <tr>
+                        <th>Ticker</th>
+                        <th>Prix Actuel</th>
+                        <th>Potentiel 7 jours (%)</th>
+                        <th>Potentiel 1 mois (%)</th>
+                        <th>Potentiel 3 mois (%)</th>
+                    </tr>
+            `;
+            for (let result of top10) {
+                if (result.error) {
+                    output += `<tr><td>${result.ticker}</td><td colspan="4">${result.error}</td></tr>`;
+                } else {
+                    output += `
+                        <tr>
+                            <td>${result.ticker}</td>
+                            <td>${result.current_price.toFixed(2)}</td>
+                            <td>${result.potential_7.toFixed(2)}</td>
+                            <td>${result.potential_30.toFixed(2)}</td>
+                            <td>${result.potential_90.toFixed(2)}</td>
+                        </tr>
+                    `;
+                }
+            }
+            output += "</table>";
+            document.getElementById("output").innerHTML = output;
+
+            // Dessiner un graphique simple pour la première action valide
+            let validResult = top10.find(r => !r.error);
+            if (validResult) {
+                let ctx = document.getElementById("chart").getContext("2d");
+                new Chart(ctx, {
+                    type: "line",
+                    data: {
+                        labels: validResult.historical_dates,
+                        datasets: [{
+                            label: `Prix de ${validResult.ticker}`,
+                            data: validResult.historical_prices,
+                            borderColor: "blue",
+                            fill: false
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        scales: {
+                            x: { title: { display: true, text: "Date" } },
+                            y: { title: { display: true, text: "Prix" } }
+                        }
+                    }
+                });
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</body>
+</html>
